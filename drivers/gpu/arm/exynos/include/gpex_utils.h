@@ -25,6 +25,8 @@
 #include <linux/device.h>
 #include <linux/sysfs.h>
 
+#include <gpex_pred.h>
+
 #define CTX_NAME_SIZE 32
 
 struct kbase_device;
@@ -34,6 +36,7 @@ struct platform_context {
 	int cmar_boost;
 	pid_t pid;
 	char name[CTX_NAME_SIZE];
+	struct gpex_pred_ctx pred;
 };
 
 typedef struct ifpo_info *ifpo_info_ptr;

@@ -20,6 +20,15 @@
  * The same samples move the per-uid readahead budget used by
  * app_prefetch: down when the app barely faults, up only when the last
  * replay hit its budget and the app still faults a lot.
+ *
+ * The GPU follows the same shape. The launch window carries a GPU floor
+ * that starts at the legacy 754 MHz and drops to the level of the uid
+ * once it is known. While the app runs, mali_kbase reports one session
+ * per stretch of frames (peak demand in MHz, share of frames that
+ * wanted more than the level allows). The peak EMA picks the class of
+ * the uid, a high share of capped frames moves it one level up. The level bounds the
+ * floor the frame predictor in mali_kbase may ask for. The energy of
+ * the GPU floor is accounted in mali_kbase, which owns the credit.
  */
 
 #include <linux/atomic.h>
@@ -39,6 +48,7 @@
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
+#include <linux/app_learn_gpu.h>
 #include <soc/samsung/exynos-ufcc.h>
 #include "app_learn.h"
 
@@ -54,6 +64,25 @@ static const struct ap_lv ap_lv[AP_LEARN_LV_MAX + 1] = {
 	{ 1742000, 2000, 0 },
 	{ 2002000, 0,    0 },
 	{ 2002000, 0,    1500 },
+};
+
+struct ap_glv {
+	unsigned int launch_khz;
+	unsigned int hold_ms;
+	unsigned int cap_khz;
+};
+
+static const struct ap_glv ap_glv[AP_LEARN_GLV_MAX + 1] = {
+	{ 0,      0,    598000  },
+	{ 433000, 1000, 754000  },
+	{ 598000, 1500, 865000  },
+	{ 754000, 1500, 1001000 },
+	{ 754000, 1500, 1196000 },
+};
+
+struct ap_look {
+	unsigned int level;
+	unsigned int glevel;
 };
 
 struct ap_ident {
@@ -117,6 +146,22 @@ static unsigned int failsafe_ms = 6000;
 module_param(failsafe_ms, uint, 0644);
 MODULE_PARM_DESC(failsafe_ms, "release the floor if the window never closes");
 
+static bool gpu_learn = true;
+module_param(gpu_learn, bool, 0644);
+MODULE_PARM_DESC(gpu_learn, "own the GPU floor of the launch window and learn a GPU level per uid");
+
+static unsigned int gpu_class_mhz[AP_LEARN_GLV_MAX] = { 450, 600, 760, 950 };
+module_param_array(gpu_class_mhz, uint, NULL, 0644);
+MODULE_PARM_DESC(gpu_class_mhz, "peak GPU demand in MHz up to which a uid stays at level 0..3");
+
+static unsigned int gpu_press_hi = 150;
+module_param(gpu_press_hi, uint, 0644);
+MODULE_PARM_DESC(gpu_press_hi, "permille of capped frames that raise the GPU level");
+
+static unsigned int gpu_samples = 2;
+module_param(gpu_samples, uint, 0644);
+MODULE_PARM_DESC(gpu_samples, "GPU sessions before a uid GPU level may change");
+
 static struct {
 	struct mutex lock;
 	bool started;
@@ -134,6 +179,8 @@ static struct {
 	u64 cpu0;
 	unsigned long mf0;
 	unsigned long t_ident;
+	unsigned int gkhz;
+	unsigned int glevel;
 } S = {
 	.lock = __MUTEX_INITIALIZER(S.lock),
 };
@@ -143,6 +190,7 @@ static struct work_struct begin_work;
 static struct work_struct finish_work;
 static struct delayed_work rel_work;
 static struct delayed_work sample_work;
+static struct delayed_work grel_work;
 static bool ap_ok;
 
 static atomic_long_t st_begins;
@@ -154,6 +202,11 @@ static atomic_long_t st_ufc_fail;
 static atomic64_t st_cost;
 static atomic64_t st_base;
 static atomic_long_t st_lv[AP_LEARN_LV_MAX + 1];
+static atomic_long_t st_glv[AP_LEARN_GLV_MAX + 1];
+static atomic_long_t st_gsessions;
+static atomic_long_t st_ghints;
+static atomic_long_t st_gset;
+static atomic_long_t st_gfail;
 
 static u64 ap_w(unsigned int khz)
 {
@@ -178,6 +231,51 @@ static bool ap_ufc_set(int khz)
 	ret = fn(ARGOS, PM_QOS_MIN_LIMIT, khz);
 	symbol_put(ufc_update_request);
 	return !ret;
+}
+
+static bool ap_gpu_floor(unsigned int khz, bool begin)
+{
+	void (*fn)(unsigned int, bool);
+
+	fn = symbol_get(gpex_pred_launch_floor);
+	if (!fn)
+		return false;
+	fn(khz, begin);
+	symbol_put(gpex_pred_launch_floor);
+	return true;
+}
+
+/* S.lock held */
+static void ap_gpu_set(unsigned int khz, bool begin)
+{
+	if (khz == S.gkhz && !begin)
+		return;
+
+	if (!ap_gpu_floor(khz, begin)) {
+		atomic_long_inc(&st_gfail);
+		return;
+	}
+	atomic_long_inc(&st_gset);
+	S.gkhz = khz;
+}
+
+/* S.lock held */
+static void ap_gresched(void)
+{
+	unsigned long now = jiffies, due, limit;
+
+	if (!S.gkhz)
+		return;
+
+	due = S.t_begin + msecs_to_jiffies(ap_glv[S.glevel].hold_ms);
+	limit = S.t_begin + msecs_to_jiffies(READ_ONCE(failsafe_ms));
+	if (time_after(due, limit))
+		due = limit;
+
+	if (time_before_eq(due, now))
+		ap_gpu_set(0, false);
+	else
+		mod_delayed_work(ap_wq, &grel_work, due - now);
 }
 
 static void ap_accrue(unsigned long now)
@@ -247,6 +345,7 @@ static void ap_settle(void)
 static void ap_release(void)
 {
 	ap_set_floor(0);
+	ap_gpu_set(0, false);
 	ap_settle();
 }
 
@@ -315,6 +414,7 @@ static void ap_begin_fn(struct work_struct *work)
 	}
 	cancel_delayed_work(&rel_work);
 	cancel_delayed_work(&sample_work);
+	cancel_delayed_work(&grel_work);
 	ap_drop_pid();
 
 	S.started = true;
@@ -330,6 +430,13 @@ static void ap_begin_fn(struct work_struct *work)
 	atomic_long_inc(&st_lv[AP_LEARN_LV_DEF]);
 	ap_set_floor(ap_lv[AP_LEARN_LV_DEF].khz);
 	ap_resched();
+
+	if (READ_ONCE(gpu_learn)) {
+		S.glevel = AP_LEARN_GLV_DEF;
+		atomic_long_inc(&st_glv[AP_LEARN_GLV_DEF]);
+		ap_gpu_set(ap_glv[AP_LEARN_GLV_DEF].launch_khz, true);
+		ap_gresched();
+	}
 	mutex_unlock(&S.lock);
 }
 
@@ -340,6 +447,7 @@ static void ap_finish_fn(struct work_struct *work)
 		S.finished = true;
 		S.t_finish = jiffies;
 		atomic_long_inc(&st_finishes);
+		ap_gpu_set(0, false);
 		if (S.khz)
 			ap_resched();
 		else
@@ -364,23 +472,43 @@ static void ap_rel_fn(struct work_struct *work)
 	mutex_unlock(&S.lock);
 }
 
+static void ap_grel_fn(struct work_struct *work)
+{
+	mutex_lock(&S.lock);
+	ap_gpu_set(0, false);
+	mutex_unlock(&S.lock);
+}
+
 static void ap_look_op(struct ap_learn *l, void *arg)
 {
-	*(unsigned int *)arg = l->level;
+	struct ap_look *lk = arg;
+
+	lk->level = l->level;
+	lk->glevel = l->g_level;
 }
 
 static void ap_ident_fn(struct work_struct *work)
 {
 	struct ap_ident *id = container_of(work, struct ap_ident, work);
 	struct task_struct *p;
-	unsigned int want = AP_LEARN_LV_DEF;
+	struct ap_look lk = { AP_LEARN_LV_DEF, AP_LEARN_GLV_DEF };
+	unsigned int want, gwant;
 	unsigned int lo;
 
 	mutex_lock(&S.lock);
 	if (!S.started || S.settled)
 		goto out;
-	if (!ap_learn_entry_op(id->uid, true, ap_look_op, &want))
+	if (!ap_learn_entry_op(id->uid, true, ap_look_op, &lk))
 		goto out;
+
+	want = lk.level;
+	gwant = min_t(unsigned int, lk.glevel, AP_LEARN_GLV_MAX);
+	if (S.gkhz && READ_ONCE(gpu_learn) && gwant != S.glevel) {
+		S.glevel = gwant;
+		atomic_long_inc(&st_glv[gwant]);
+		ap_gpu_set(ap_glv[gwant].launch_khz, false);
+		ap_gresched();
+	}
 
 	lo = min_t(unsigned int, READ_ONCE(min_level), AP_LEARN_LV_MAX);
 	want = clamp_t(unsigned int, want, lo, AP_LEARN_LV_MAX);
@@ -540,6 +668,7 @@ void ap_learn_uid_changed(uid_t uid)
 
 void ap_learn_init_entry(struct ap_learn *l)
 {
+	l->g_level = AP_LEARN_GLV_DEF;
 	l->level = AP_LEARN_LV_DEF;
 	l->pf_step = AP_LEARN_PF_DEF;
 }
@@ -572,6 +701,95 @@ void ap_learn_reset(void)
 	mutex_lock(&S.lock);
 	S.credit = 0;
 	mutex_unlock(&S.lock);
+}
+
+static void ap_gh_op(struct ap_learn *l, void *arg)
+{
+	struct app_gpu_hint *h = arg;
+
+	h->level = l->g_level;
+	h->cap_khz = ap_glv[l->g_level].cap_khz;
+	h->peak_mhz = l->g_peak;
+	h->samples = l->g_samples;
+}
+
+bool app_learn_gpu_hint(uid_t uid, struct app_gpu_hint *h)
+{
+	if (!READ_ONCE(ap_ok) || !READ_ONCE(gpu_learn))
+		return false;
+	if (!ap_learn_entry_op(uid, false, ap_gh_op, h))
+		return false;
+
+	atomic_long_inc(&st_ghints);
+	return true;
+}
+EXPORT_SYMBOL_GPL(app_learn_gpu_hint);
+
+static void ap_gfb_op(struct ap_learn *l, void *arg)
+{
+	const struct app_gpu_fb *fb = arg;
+	unsigned int peak = min_t(unsigned int, fb->peak_mhz, U16_MAX);
+	unsigned int press = min_t(unsigned int, fb->press_pm, 1000);
+	unsigned int cls, target;
+	int d;
+
+	if (!l->g_samples) {
+		l->g_peak = peak;
+		l->g_press = press;
+	} else {
+		d = (int)peak - (int)l->g_peak;
+		l->g_peak = (u16)((int)l->g_peak + d / 4);
+		d = (int)press - (int)l->g_press;
+		l->g_press = (u16)((int)l->g_press + d / 4);
+	}
+	if (l->g_samples < U16_MAX)
+		l->g_samples++;
+	l->g_cost += fb->cost;
+	l->g_base += fb->base;
+
+	if (l->g_samples < READ_ONCE(gpu_samples))
+		return;
+
+	for (cls = 0; cls < AP_LEARN_GLV_MAX; cls++)
+		if (l->g_peak <= READ_ONCE(gpu_class_mhz[cls]))
+			break;
+	target = cls;
+	if (l->g_press >= READ_ONCE(gpu_press_hi) && target <= l->g_level)
+		target = min_t(unsigned int, l->g_level + 1, AP_LEARN_GLV_MAX);
+
+	if (target > l->g_level) {
+		l->g_level++;
+		l->g_up++;
+	} else if (target < l->g_level) {
+		l->g_level--;
+		l->g_down++;
+	}
+}
+
+void app_learn_gpu_session(uid_t uid, const struct app_gpu_fb *fb)
+{
+	if (!READ_ONCE(ap_ok) || !READ_ONCE(gpu_learn))
+		return;
+
+	if (ap_learn_entry_op(uid, true, ap_gfb_op, (void *)fb))
+		atomic_long_inc(&st_gsessions);
+}
+EXPORT_SYMBOL_GPL(app_learn_gpu_session);
+
+static int ap_gfmt(char *buf, int len, uid_t uid, const struct ap_learn *l)
+{
+	unsigned int pct = l->g_base ? div64_u64(l->g_cost * 100, l->g_base) :
+				       100;
+
+	return sysfs_emit_at(buf, len,
+			     "uid %u glevel %u launch_khz %u hold_ms %u "
+			     "cap_khz %u peak_mhz %u press_pm %u samples %u "
+			     "up %u down %u cost_pct %u\n",
+			     uid, l->g_level, ap_glv[l->g_level].launch_khz,
+			     ap_glv[l->g_level].hold_ms,
+			     ap_glv[l->g_level].cap_khz, l->g_peak,
+			     l->g_press, l->g_samples, l->g_up, l->g_down,
+			     pct);
 }
 
 static int ap_fmt(char *buf, int len, uid_t uid, const struct ap_learn *l)
@@ -625,12 +843,41 @@ static ssize_t learn_stats_show(struct kobject *kobj,
 			  READ_ONCE(S.khz));
 }
 
+static ssize_t gpu_learned_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	return ap_learn_foreach(buf, 0, ap_gfmt);
+}
+
+static ssize_t gpu_learn_stats_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf,
+			  "sessions %ld\nhints %ld\nlaunch_set %ld\n"
+			  "launch_fail %ld\nglv0 %ld\nglv1 %ld\nglv2 %ld\n"
+			  "glv3 %ld\nglv4 %ld\nlaunch_floor_khz %u\n",
+			  atomic_long_read(&st_gsessions),
+			  atomic_long_read(&st_ghints),
+			  atomic_long_read(&st_gset),
+			  atomic_long_read(&st_gfail),
+			  atomic_long_read(&st_glv[0]),
+			  atomic_long_read(&st_glv[1]),
+			  atomic_long_read(&st_glv[2]),
+			  atomic_long_read(&st_glv[3]),
+			  atomic_long_read(&st_glv[4]),
+			  READ_ONCE(S.gkhz));
+}
+
 static struct kobj_attribute learned_attr = __ATTR_RO(learned);
 static struct kobj_attribute learn_stats_attr = __ATTR_RO(learn_stats);
+static struct kobj_attribute gpu_learned_attr = __ATTR_RO(gpu_learned);
+static struct kobj_attribute gpu_learn_stats_attr = __ATTR_RO(gpu_learn_stats);
 
 static struct attribute *ap_learn_attrs[] = {
 	&learned_attr.attr,
 	&learn_stats_attr.attr,
+	&gpu_learned_attr.attr,
+	&gpu_learn_stats_attr.attr,
 	NULL,
 };
 
@@ -648,6 +895,7 @@ int ap_learn_init(struct kobject *kobj)
 	INIT_WORK(&finish_work, ap_finish_fn);
 	INIT_DELAYED_WORK(&rel_work, ap_rel_fn);
 	INIT_DELAYED_WORK(&sample_work, ap_sample_fn);
+	INIT_DELAYED_WORK(&grel_work, ap_grel_fn);
 
 	if (kobj && sysfs_create_group(kobj, &ap_learn_group))
 		pr_warn("app_learn: sysfs registration failed\n");

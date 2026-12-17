@@ -223,6 +223,18 @@ config MALI_EXYNOS_INTERACTIVE_BOOST
     help
       Choose this option to for GPU interactive boost support.
 
+config MALI_EXYNOS_FRAME_PREDICT
+    bool "Predict the GPU work of the next frame and put a floor under DVFS"
+    depends on MALI_EXYNOS_DVFS && MALI_EXYNOS_CLOCK
+    default y if SOC_S5E3830
+    default n
+    help
+      Measure the work of every frame in cycles per kbase context and
+      lock the lowest GPU clock that finishes the next frame in time as
+      a minimum clock before it starts. The reactive governor and the
+      TMU and SSRM ceilings stay in charge. Per app levels come from
+      APP_LAUNCH_LEARN when it is enabled.
+
 config MALI_EXYNOS_EHMP
     bool "Enable Mali EHMP support"
 	depends on MALI_EXYNOS_QOS

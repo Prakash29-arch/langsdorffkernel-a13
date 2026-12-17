@@ -11,6 +11,8 @@
 #define AP_LEARN_LV_DEF		3
 #define AP_LEARN_PF_MAX		6
 #define AP_LEARN_PF_DEF		4
+#define AP_LEARN_GLV_MAX	4
+#define AP_LEARN_GLV_DEF	3
 
 /* Per-uid learned state, embedded in struct ap_entry (ap_mutex). */
 struct ap_learn {
@@ -25,6 +27,14 @@ struct ap_learn {
 	u16 lv_down;
 	u64 cost;
 	u64 base;
+	u16 g_peak;
+	u16 g_press;
+	u16 g_samples;
+	u8 g_level;
+	u16 g_up;
+	u16 g_down;
+	u64 g_cost;
+	u64 g_base;
 };
 
 int ap_learn_init(struct kobject *kobj);

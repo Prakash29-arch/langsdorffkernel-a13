@@ -28,6 +28,7 @@
 #include <gpex_clock.h>
 #include <gpex_ifpo.h>
 #include <gpex_tsg.h>
+#include <gpex_pred.h>
 #include <gpex_clboost.h>
 #include <gpex_cmar_sched.h>
 #include <gpexbe_devicetree.h>
@@ -82,6 +83,7 @@ int gpex_platform_init(struct device **dev)
 	gpexbe_smc_init();
 	gpex_cmar_sched_init();
 	gpex_tsg_init(dev);
+	gpex_pred_init();
 
 	gpexbe_mem_usage_init();
 
@@ -105,6 +107,7 @@ void gpex_platform_term()
 	gpexwa_ehmp_term();
 	gpexwa_interactive_boost_term();
 
+	gpex_pred_term();
 	gpex_tsg_term();
 	gpex_cmar_sched_term();
 	gpexbe_smc_term();

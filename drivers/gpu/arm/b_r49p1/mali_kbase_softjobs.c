@@ -1650,6 +1650,7 @@ void kbase_finish_soft_job(struct kbase_jd_atom *katom)
 					     katom->event_code == BASE_JD_EVENT_DONE ? 0 : -EFAULT);
 
 		mali_exynos_update_jobsubmit_time();
+		mali_exynos_frame_end(katom->kctx);
 		mali_exynos_amigo_interframe_hw_update_eof();
 
 		break;

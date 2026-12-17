@@ -922,8 +922,15 @@ config APP_LAUNCH_LEARN
 	  from the major faults of the same samples.
 
 	  The floor is applied through exynos-ufcc, which must be loaded.
+
+	  The GPU launch floor and a GPU level per uid are learned the same
+	  way. The level caps and seeds the minimum clock that the mali_kbase
+	  frame predictor puts under the GPU governor, see
+	  MALI_EXYNOS_FRAME_PREDICT.
+
 	  Runtime control is under /sys/module/app_learn/parameters/ and
-	  /sys/kernel/mm/app_prefetch/{learned,learn_stats}.
+	  /sys/kernel/mm/app_prefetch/{learned,learn_stats,gpu_learned,
+	  gpu_learn_stats}.
 
 config EXEC_THP
 	bool "Self-learning huge pages for hot executable code"

@@ -154,6 +154,11 @@ void mali_exynos_update_jobsubmit_time(void)
 	gpex_dvfs_notify_frame_end();
 }
 
+void mali_exynos_frame_end(struct kbase_context *kctx)
+{
+	gpex_pred_frame_end(kctx->platform_data);
+}
+
 void mali_exynos_sum_jobs_time(int slot_nr)
 {
 	gpex_tsg_sum_jobs_time(slot_nr);
@@ -476,6 +481,9 @@ static int mali_exynos_kbase_context_init(struct kbase_context *kctx)
 	struct platform_context *pctx = kcalloc(1, sizeof(struct platform_context), GFP_KERNEL);
 	char current_name[sizeof(current->comm)];
 
+	if (!pctx)
+		return -ENOMEM;
+
 	pctx->cmar_boost = CMAR_BOOST_DEFAULT;
 	pctx->pid = kctx->pid;
 
@@ -483,6 +491,7 @@ static int mali_exynos_kbase_context_init(struct kbase_context *kctx)
 	strncpy((char *)(&pctx->name), current_name, sizeof(current->comm));
 
 	kctx->platform_data = pctx;
+	gpex_pred_ctx_init(pctx);
 
 	return 0;
 }
@@ -490,6 +499,7 @@ static int mali_exynos_kbase_context_init(struct kbase_context *kctx)
 static void mali_exynos_kbase_context_term(struct kbase_context *kctx)
 {
 	gpexwa_ehmp_unset();
+	gpex_pred_ctx_term(kctx->platform_data);
 	kfree(kctx->platform_data);
 }
 
