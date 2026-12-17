@@ -4,21 +4,27 @@
 
 #include <linux/types.h>
 
-/* What the learner knows about a uid before the GPU frames show up. */
+/*
+ * What the learner knows about a uid before the GPU frames show up.
+ * first is set while nothing below the top level has been proven yet.
+ */
 struct app_gpu_hint {
 	unsigned int level;
 	unsigned int cap_khz;
 	unsigned int peak_mhz;
 	unsigned int samples;
+	bool first;
 };
 
 /*
  * One continuous stretch of GPU frames of a uid, measured by the driver.
- * press_pm is the permille of frames that wanted a clock above the cap.
+ * press_pm is the permille of frames that wanted a clock above the cap,
+ * late_pm the permille of frames that wanted more than the clock they got.
  */
 struct app_gpu_fb {
 	unsigned int peak_mhz;
 	unsigned int press_pm;
+	unsigned int late_pm;
 	unsigned int frames;
 	u64 cost;
 	u64 base;

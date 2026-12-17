@@ -315,6 +315,7 @@ void mali_exynos_update_jobslot_util(int slot, bool gpu_active, u32 ns_time)
 		gpex_gts_update_jobslot_util(gpu_active, ns_time);
 		gpex_dvfs_notify_busy_ns(gpu_active,
 					 (u64)ns_time << MALI_EXYNOS_PM_TIME_SHIFT);
+		gpex_pred_busy(gpu_active, (u64)ns_time << MALI_EXYNOS_PM_TIME_SHIFT);
 	}
 }
 

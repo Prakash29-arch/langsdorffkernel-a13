@@ -12,11 +12,15 @@ struct platform_context;
 /* per kbase context, embedded in struct platform_context */
 struct gpex_pred_ctx {
 	struct list_head node;
-	atomic64_t kcyc;
+	atomic64_t wt;
 	u64 last_ns;
+	u64 busy_ns0;
+	u64 busy_nk0;
+	u64 wt0;
 	u32 demand_mhz;
 	u32 uid;
 	u16 frames;
+	u8 sat_streak;
 	bool listed;
 };
 
@@ -46,13 +50,28 @@ void gpex_pred_ctx_init(struct platform_context *pctx);
 void gpex_pred_ctx_term(struct platform_context *pctx);
 
 /**
- * gpex_pred_job_done() - charge a finished atom to its context
+ * gpex_pred_job_done() - weigh a finished atom for its context
  * @pctx: platform context of the atom's kbase context
- * @ns_spent: atom execution time in nanoseconds
+ * @ns_spent: atom time in nanoseconds, only used as a share weight
+ *
+ * The weights split the busy time of the GPU between the contexts, they
+ * are never summed into a demand.
  *
  * Context: hwaccess_lock held, interrupts disabled.
  */
 void gpex_pred_job_done(struct platform_context *pctx, u64 ns_spent);
+
+/**
+ * gpex_pred_busy() - account one pm metrics interval
+ * @gpu_active: a job was on a slot for the whole interval
+ * @ns: length of the interval in nanoseconds
+ *
+ * Active intervals do not overlap, so their sum is the time the GPU was
+ * really busy. It is turned into kilocycles at the current clock.
+ *
+ * Context: pm metrics lock held, interrupts disabled.
+ */
+void gpex_pred_busy(bool gpu_active, u64 ns);
 
 /**
  * gpex_pred_frame_end() - the out fence of a frame of this context fired
@@ -80,6 +99,10 @@ static inline void gpex_pred_ctx_term(struct platform_context *pctx)
 }
 
 static inline void gpex_pred_job_done(struct platform_context *pctx, u64 ns_spent)
+{
+}
+
+static inline void gpex_pred_busy(bool gpu_active, u64 ns)
 {
 }
 

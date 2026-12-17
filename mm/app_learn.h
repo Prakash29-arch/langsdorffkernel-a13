@@ -29,8 +29,11 @@ struct ap_learn {
 	u64 base;
 	u16 g_peak;
 	u16 g_press;
+	u16 g_late;
 	u16 g_samples;
 	u8 g_level;
+	u8 g_hold;
+	u8 g_first;
 	u16 g_up;
 	u16 g_down;
 	u64 g_cost;
