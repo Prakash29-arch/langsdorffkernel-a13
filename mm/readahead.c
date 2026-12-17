@@ -24,6 +24,7 @@
 #include <linux/fadvise.h>
 #include <linux/sched/mm.h>
 #include <trace/hooks/mm.h>
+#include <linux/app_prefetch.h>
 
 #include "internal.h"
 
@@ -274,6 +275,7 @@ void do_page_cache_ra(struct readahead_control *ractl,
 	if (nr_to_read > end_index - index)
 		nr_to_read = end_index - index + 1;
 
+	app_prefetch_record(inode, index, nr_to_read);
 	page_cache_ra_unbounded(ractl, nr_to_read, lookahead_size);
 }
 

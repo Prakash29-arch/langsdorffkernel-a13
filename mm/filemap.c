@@ -44,6 +44,7 @@
 #include <linux/page_idle.h>
 #include <asm/pgalloc.h>
 #include <asm/tlbflush.h>
+#include <linux/app_prefetch.h>
 #include "internal.h"
 
 #ifdef CONFIG_PAGE_BOOST_RECORDING
@@ -2877,6 +2878,7 @@ page_put:
 		count_vm_event(PGMAJFAULT);
 		count_memcg_event_mm(vmf->vma->vm_mm, PGMAJFAULT);
 		ret = VM_FAULT_MAJOR;
+		app_prefetch_record(inode, offset, 1);
 		fpin = do_sync_mmap_readahead(vmf);
 retry_find:
 		page = pagecache_get_page(mapping, offset,

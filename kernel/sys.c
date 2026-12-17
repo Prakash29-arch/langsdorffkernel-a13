@@ -80,6 +80,7 @@
 #include "uid16.h"
 
 #include <trace/hooks/sys.h>
+#include <linux/app_prefetch.h>
 
 #ifndef SET_UNALIGN_CTL
 # define SET_UNALIGN_CTL(a, b)	(-EINVAL)
@@ -710,7 +711,9 @@ long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
 	if (retval < 0)
 		goto error;
 
-	return commit_creds(new);
+	retval = commit_creds(new);
+	app_prefetch_uid_changed();
+	return retval;
 
 error:
 	abort_creds(new);

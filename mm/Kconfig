@@ -895,6 +895,36 @@ config PAGE_BOOST_RECORDING
 	  As Android executes an app one by one, only allow 1 recording
 	  at a time.
 
+config APP_LAUNCH_PREFETCH
+	bool "Per-uid app launch readahead"
+	depends on MMU && SYSFS
+	help
+	  Remember the readahead windows an app uid issues while a launch
+	  is in progress and replay them as asynchronous readahead the
+	  next time the same uid is started from zygote. Records are kept
+	  in RAM only and files are looked up by sb dev, inode number and
+	  generation, so nothing is pinned between launches.
+
+	  Runtime control is under /sys/module/app_prefetch/parameters/
+	  and /sys/kernel/mm/app_prefetch/.
+
+config APP_LAUNCH_LEARN
+	bool "Per-uid learned launch boost and prefetch budget"
+	depends on APP_LAUNCH_PREFETCH && MODULES && CPU_FREQ
+	default y
+	help
+	  Own the CPU frequency floor of the power HAL launch boost and
+	  adapt it per app uid from measured CPU time of earlier launches.
+	  Apps that do not need the boost get a lower and shorter floor,
+	  CPU-bound apps may keep it for a bit longer, paid for with the
+	  energy saved on the others, so the average never exceeds the
+	  fixed boost. The readahead budget of app_prefetch is adapted
+	  from the major faults of the same samples.
+
+	  The floor is applied through exynos-ufcc, which must be loaded.
+	  Runtime control is under /sys/module/app_learn/parameters/ and
+	  /sys/kernel/mm/app_prefetch/{learned,learn_stats}.
+
 config GUP_TEST
 	bool "Enable infrastructure for get_user_pages()-related unit tests"
 	help
