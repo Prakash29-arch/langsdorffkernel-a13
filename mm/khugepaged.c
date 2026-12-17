@@ -11,6 +11,7 @@
 #include <linux/mm_inline.h>
 #include <linux/kthread.h>
 #include <linux/khugepaged.h>
+#include <linux/exec_thp.h>
 #include <linux/freezer.h>
 #include <linux/mman.h>
 #include <linux/hashtable.h>
@@ -451,6 +452,14 @@ static bool hugepage_vma_check(struct vm_area_struct *vma,
 	if (shmem_file(vma->vm_file))
 		return shmem_huge_enabled(vma);
 
+	/* Hot executable file mappings are governed by exec_thp. */
+	if (exec_thp_vma_ok(vma, vm_flags))
+		return true;
+
+	/* Anonymous memory needs the global switch, exec_thp does not open it. */
+	if (!khugepaged_always() && !khugepaged_req_madv())
+		return false;
+
 	/* THP settings require madvise. */
 	if (!(vm_flags & VM_HUGEPAGE) && !khugepaged_always())
 		return false;
@@ -832,6 +841,8 @@ static bool khugepaged_scan_abort(int nid)
 /* Defrag for khugepaged will enter direct reclaim/compaction if necessary */
 static inline gfp_t alloc_hugepage_khugepaged_gfpmask(void)
 {
+	if (exec_thp_only())
+		return exec_thp_gfp();
 	return khugepaged_defrag() ? GFP_TRANSHUGE : GFP_TRANSHUGE_LIGHT;
 }
 
@@ -933,6 +944,19 @@ static struct page *khugepaged_alloc_hugepage(bool *wait)
 
 static bool khugepaged_prealloc_page(struct page **hpage, bool *wait)
 {
+	/* exec_thp allocates when a chunk is actually collapsed */
+	if (exec_thp_only()) {
+		if (IS_ERR(*hpage)) {
+			*hpage = NULL;
+			return false;
+		}
+		if (*hpage && page_count(*hpage) > 1) {
+			put_page(*hpage);
+			*hpage = NULL;
+		}
+		return true;
+	}
+
 	/*
 	 * If the hpage allocated earlier was briefly exposed in page cache
 	 * before collapse_file() failed, it is possible that racing lookups
@@ -957,6 +981,20 @@ static bool khugepaged_prealloc_page(struct page **hpage, bool *wait)
 static struct page *
 khugepaged_alloc_page(struct page **hpage, gfp_t gfp, int node)
 {
+	if (exec_thp_only() && !*hpage) {
+		struct page *page = alloc_pages(gfp, HPAGE_PMD_ORDER);
+
+		if (!page) {
+			count_vm_event(THP_COLLAPSE_ALLOC_FAILED);
+			exec_thp_alloc_failed();
+			*hpage = ERR_PTR(-ENOMEM);
+			return NULL;
+		}
+		prep_transhuge_page(page);
+		count_vm_event(THP_COLLAPSE_ALLOC);
+		*hpage = page;
+	}
+
 	VM_BUG_ON(!*hpage);
 
 	return  *hpage;
@@ -1992,6 +2030,8 @@ xa_unlocked:
 		page_ref_add(new_page, HPAGE_PMD_NR - 1);
 		if (is_shmem)
 			set_page_dirty(new_page);
+		else if (exec_thp_only())
+			SetPageActive(new_page);
 		lru_cache_add(new_page);
 
 		/*
@@ -2051,7 +2091,8 @@ out:
 }
 
 static void khugepaged_scan_file(struct mm_struct *mm,
-		struct file *file, pgoff_t start, struct page **hpage)
+		struct file *file, pgoff_t start, struct page **hpage,
+		unsigned int max_none)
 {
 	struct page *page = NULL;
 	struct address_space *mapping = file->f_mapping;
@@ -2088,7 +2129,7 @@ static void khugepaged_scan_file(struct mm_struct *mm,
 		}
 		khugepaged_node_load[node]++;
 
-		if (!PageLRU(page)) {
+		if (!PageLRU(page) || PageUnevictable(page)) {
 			result = SCAN_PAGE_LRU;
 			break;
 		}
@@ -2115,7 +2156,7 @@ static void khugepaged_scan_file(struct mm_struct *mm,
 	rcu_read_unlock();
 
 	if (result == SCAN_SUCCEED) {
-		if (present < HPAGE_PMD_NR - khugepaged_max_ptes_none) {
+		if (present < HPAGE_PMD_NR - max_none) {
 			result = SCAN_EXCEED_NONE_PTE;
 		} else {
 			node = khugepaged_find_target_node();
@@ -2127,7 +2168,8 @@ static void khugepaged_scan_file(struct mm_struct *mm,
 }
 #else
 static void khugepaged_scan_file(struct mm_struct *mm,
-		struct file *file, pgoff_t start, struct page **hpage)
+		struct file *file, pgoff_t start, struct page **hpage,
+		unsigned int max_none)
 {
 	BUILD_BUG();
 }
@@ -2209,13 +2251,35 @@ skip:
 				  khugepaged_scan.address + HPAGE_PMD_SIZE >
 				  hend);
 			if (IS_ENABLED(CONFIG_SHMEM) && vma->vm_file) {
-				struct file *file = get_file(vma->vm_file);
+				struct file *file;
 				pgoff_t pgoff = linear_page_index(vma,
 						khugepaged_scan.address);
+				unsigned int max_none = khugepaged_max_ptes_none;
+				unsigned int collapsed;
+				bool exec = exec_thp_vma_ok(vma, vma->vm_flags);
 
+				if (exec && !exec_thp_chunk_wanted(vma,
+						khugepaged_scan.address,
+						&max_none)) {
+					khugepaged_scan.address += HPAGE_PMD_SIZE;
+					progress += 16;
+					if (progress >= pages)
+						goto breakouterloop;
+					continue;
+				}
+
+				file = get_file(vma->vm_file);
+				collapsed = khugepaged_pages_collapsed;
 				mmap_read_unlock(mm);
+				if (exec)
+					lru_add_drain_all();
 				ret = 1;
-				khugepaged_scan_file(mm, file, pgoff, hpage);
+				khugepaged_scan_file(mm, file, pgoff, hpage,
+						     max_none);
+				if (exec)
+					exec_thp_chunk_done(file, pgoff,
+						khugepaged_pages_collapsed !=
+						collapsed);
 				fput(file);
 			} else {
 				ret = khugepaged_scan_pmd(mm, vma,
@@ -2281,11 +2345,20 @@ static void khugepaged_do_scan(void)
 	struct page *hpage = NULL;
 	unsigned int progress = 0, pass_through_head = 0;
 	unsigned int pages = khugepaged_pages_to_scan;
+	bool exec_only = exec_thp_only();
+	u64 exec_ns = 0;
 	bool wait = true;
 
 	barrier(); /* write khugepaged_pages_to_scan to local stack */
 
-	lru_add_drain_all();
+	if (exec_only) {
+		pages = exec_thp_scan_budget();
+		if (!pages)
+			return;
+		exec_ns = current->se.sum_exec_runtime;
+	} else {
+		lru_add_drain_all();
+	}
 
 	while (progress < pages) {
 		if (!khugepaged_prealloc_page(&hpage, &wait))
@@ -2294,6 +2367,9 @@ static void khugepaged_do_scan(void)
 		cond_resched();
 
 		if (unlikely(kthread_should_stop() || try_to_freeze()))
+			break;
+
+		if (exec_only && exec_thp_should_abort())
 			break;
 
 		spin_lock(&khugepaged_mm_lock);
@@ -2310,6 +2386,10 @@ static void khugepaged_do_scan(void)
 
 	if (!IS_ERR_OR_NULL(hpage))
 		put_page(hpage);
+
+	if (exec_only)
+		exec_thp_pass_done(min(progress, pages),
+				   current->se.sum_exec_runtime - exec_ns);
 }
 
 static bool khugepaged_should_wakeup(void)
@@ -2322,7 +2402,9 @@ static void khugepaged_wait_work(void)
 {
 	if (khugepaged_has_work()) {
 		const unsigned long scan_sleep_jiffies =
-			msecs_to_jiffies(khugepaged_scan_sleep_millisecs);
+			msecs_to_jiffies(exec_thp_only() ?
+					 exec_thp_sleep_ms() :
+					 khugepaged_scan_sleep_millisecs);
 
 		if (!scan_sleep_jiffies)
 			return;
@@ -2422,7 +2504,8 @@ int start_stop_khugepaged(void)
 		if (!list_empty(&khugepaged_scan.mm_head))
 			wake_up_interruptible(&khugepaged_wait);
 
-		set_recommended_min_free_kbytes();
+		if (!exec_thp_only())
+			set_recommended_min_free_kbytes();
 	} else if (khugepaged_thread) {
 		kthread_stop(khugepaged_thread);
 		khugepaged_thread = NULL;
@@ -2435,7 +2518,7 @@ fail:
 void khugepaged_min_free_kbytes_update(void)
 {
 	mutex_lock(&khugepaged_mutex);
-	if (khugepaged_enabled() && khugepaged_thread)
+	if (khugepaged_enabled() && khugepaged_thread && !exec_thp_only())
 		set_recommended_min_free_kbytes();
 	mutex_unlock(&khugepaged_mutex);
 }

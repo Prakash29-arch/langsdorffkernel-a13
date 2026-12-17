@@ -4,6 +4,7 @@
 
 #include <linux/sched/coredump.h> /* MMF_VM_HUGEPAGE */
 #include <linux/shmem_fs.h>
+#include <linux/exec_thp.h>
 
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
@@ -27,15 +28,20 @@ static inline void collapse_pte_mapped_thp(struct mm_struct *mm,
 #endif
 
 #define khugepaged_enabled()					       \
-	(transparent_hugepage_flags &				       \
-	 ((1<<TRANSPARENT_HUGEPAGE_FLAG) |		       \
-	  (1<<TRANSPARENT_HUGEPAGE_REQ_MADV_FLAG)))
+	((transparent_hugepage_flags &				       \
+	  ((1<<TRANSPARENT_HUGEPAGE_FLAG) |		       \
+	   (1<<TRANSPARENT_HUGEPAGE_REQ_MADV_FLAG))) ||	       \
+	 exec_thp_enabled())
 #define khugepaged_always()				\
 	(transparent_hugepage_flags &			\
 	 (1<<TRANSPARENT_HUGEPAGE_FLAG))
 #define khugepaged_req_madv()					\
 	(transparent_hugepage_flags &				\
 	 (1<<TRANSPARENT_HUGEPAGE_REQ_MADV_FLAG))
+/* khugepaged runs only on behalf of exec_thp: anonymous THP stays off */
+#define exec_thp_only()						\
+	(exec_thp_enabled() && !khugepaged_always() &&		\
+	 !khugepaged_req_madv())
 #define khugepaged_defrag()					\
 	(transparent_hugepage_flags &				\
 	 (1<<TRANSPARENT_HUGEPAGE_DEFRAG_KHUGEPAGED_FLAG))

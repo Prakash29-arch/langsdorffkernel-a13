@@ -32,6 +32,7 @@
 #include <linux/device.h>
 #include <linux/efi.h>
 #include <linux/fb.h>
+#include <linux/exec_thp.h>
 #include <linux/fbcon.h>
 #include <linux/mem_encrypt.h>
 #include <linux/pci.h>
@@ -1088,12 +1089,17 @@ fb_blank(struct fb_info *info, int blank)
 	event.data = &blank;
 
 	fb_notifier_call_chain(FB_EARLY_EVENT_BLANK, &event);
+	if (!info->node)
+		exec_thp_screen(blank, true);
 
 	if (info->fbops->fb_blank)
 		ret = info->fbops->fb_blank(blank, info);
 
-	if (!ret)
+	if (!ret) {
 		fb_notifier_call_chain(FB_EVENT_BLANK, &event);
+		if (!info->node)
+			exec_thp_screen(blank, false);
+	}
 
 	return ret;
 }
