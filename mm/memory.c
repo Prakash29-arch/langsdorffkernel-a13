@@ -67,6 +67,7 @@
 #include <linux/migrate.h>
 #include <linux/string.h>
 #include <linux/debugfs.h>
+#include <linux/sysctl.h>
 #include <linux/userfaultfd_k.h>
 #include <linux/dax.h>
 #include <linux/oom.h>
@@ -4310,6 +4311,61 @@ static unsigned long fault_around_bytes __read_mostly =
 	rounddown_pow_of_two(32768);
 #endif
 
+/*
+ * Forked children do not inherit the file ptes of zygote and library text
+ * is executed in long runs at launch, so executable mappings map more of
+ * what is already in the page cache per fault.
+ */
+static unsigned long exec_fault_around_bytes __read_mostly = 128 * 1024;
+
+static unsigned long fault_around_pages(struct vm_area_struct *vma)
+{
+	unsigned long bytes = READ_ONCE(fault_around_bytes);
+
+	if (vma->vm_flags & VM_EXEC)
+		bytes = max(bytes, READ_ONCE(exec_fault_around_bytes));
+	return bytes >> PAGE_SHIFT;
+}
+
+#ifdef CONFIG_SYSCTL
+static unsigned int exec_fault_around_kb = 128;
+static unsigned int exec_fault_around_kb_min = PAGE_SIZE / 1024;
+static unsigned int exec_fault_around_kb_max = PTRS_PER_PTE * PAGE_SIZE / 1024;
+
+static int exec_fault_around_handler(struct ctl_table *table, int write,
+				     void *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_douintvec_minmax(table, write, buffer, lenp, ppos);
+
+	if (!ret && write) {
+		exec_fault_around_kb = rounddown_pow_of_two(exec_fault_around_kb);
+		WRITE_ONCE(exec_fault_around_bytes,
+			   (unsigned long)exec_fault_around_kb * 1024);
+	}
+	return ret;
+}
+
+static struct ctl_table exec_fault_around_table[] = {
+	{
+		.procname	= "exec_fault_around_kb",
+		.data		= &exec_fault_around_kb,
+		.maxlen		= sizeof(exec_fault_around_kb),
+		.mode		= 0644,
+		.proc_handler	= exec_fault_around_handler,
+		.extra1		= &exec_fault_around_kb_min,
+		.extra2		= &exec_fault_around_kb_max,
+	},
+	{ }
+};
+
+static int __init exec_fault_around_sysctl(void)
+{
+	register_sysctl("vm", exec_fault_around_table);
+	return 0;
+}
+late_initcall(exec_fault_around_sysctl);
+#endif
+
 #ifdef CONFIG_DEBUG_FS
 static int fault_around_bytes_get(void *data, u64 *val)
 {
@@ -4383,7 +4439,7 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 	if (vma_off >= nr_data_pages)
 		return 0;
 
-	nr_pages = READ_ONCE(fault_around_bytes) >> PAGE_SHIFT;
+	nr_pages = fault_around_pages(vmf->vma);
 	mask = ~(nr_pages * PAGE_SIZE - 1) & PAGE_MASK;
 
 	address = max(address & mask, vmf->vma->vm_start);
@@ -4421,7 +4477,7 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
 	 * if page by the offset is not ready to be mapped (cold cache or
 	 * something).
 	 */
-	if (vma->vm_ops->map_pages && fault_around_bytes >> PAGE_SHIFT > 1) {
+	if (vma->vm_ops->map_pages && fault_around_pages(vma) > 1) {
 		if (likely(!userfaultfd_minor(vmf->vma))) {
 			ret = do_fault_around(vmf);
 			if (ret)
