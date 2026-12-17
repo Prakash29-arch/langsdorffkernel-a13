@@ -131,4 +131,3 @@ obj-$(CONFIG_PAGE_REPORTING) += page_reporting.o
 obj-$(CONFIG_PAGE_BOOST_RECORDING) += io_record.o
 obj-$(CONFIG_APP_LAUNCH_PREFETCH) += app_prefetch.o
 obj-$(CONFIG_APP_LAUNCH_LEARN) += app_learn.o
-obj-$(CONFIG_EXEC_THP) += exec_thp.o

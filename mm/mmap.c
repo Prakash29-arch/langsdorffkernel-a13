@@ -39,7 +39,6 @@
 #include <linux/perf_event.h>
 #include <linux/audit.h>
 #include <linux/khugepaged.h>
-#include <linux/exec_thp.h>
 #include <linux/uprobes.h>
 #include <linux/rbtree_augmented.h>
 #include <linux/notifier.h>
@@ -1532,7 +1531,6 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 	/* Obtain the address to map to. we verify (or select) it and ensure
 	 * that it represents a valid section of the address space.
 	 */
-	addr = exec_thp_align_area(file, addr, len, prot, flags);
 	addr = get_unmapped_area(file, addr, len, pgoff, flags);
 	if (IS_ERR_VALUE(addr))
 		return addr;
@@ -1984,9 +1982,6 @@ out:
 
 	vma_set_page_prot(vma);
 	vm_write_end(vma);
-
-	if (file && (vm_flags & VM_EXEC))
-		exec_thp_vma_mapped(vma);
 
 	return addr;
 

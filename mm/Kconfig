@@ -932,31 +932,6 @@ config APP_LAUNCH_LEARN
 	  /sys/kernel/mm/app_prefetch/{learned,learn_stats,gpu_learned,
 	  gpu_learn_stats}.
 
-config EXEC_THP
-	bool "Self-learning huge pages for hot executable code"
-	depends on TRANSPARENT_HUGEPAGE && READ_ONLY_THP_FOR_FS && MMU && SYSFS
-	depends on POWER_SUPPLY
-	default y
-	help
-	  Learn which 2M aligned ranges of read-only executable file
-	  mappings (libraries, odex, oat) are hot from the accessed bits of
-	  the processes that map them, and let khugepaged back only those
-	  ranges with huge page cache pages. Cold code stays on 4K pages.
-	  The scores are kept per file (sb dev, inode, generation, size) so
-	  new processes mapping the same file do not start from zero.
-
-	  Anonymous THP is not enabled by this option and may stay at
-	  transparent_hugepage=never. Large PROT_NONE reservations are 2M
-	  aligned so that libraries loaded into them can be backed.
-
-	  The scan runs with the screen off or on a charger, never during
-	  an app launch or under memory pressure, with a small budget on
-	  battery and a back-off while nothing changes. Huge pages are
-	  clean page cache and are reclaimed whole.
-
-	  Runtime control is under /sys/module/exec_thp/parameters/ and
-	  /sys/kernel/mm/exec_thp/.
-
 config GUP_TEST
 	bool "Enable infrastructure for get_user_pages()-related unit tests"
 	help
