@@ -7,6 +7,7 @@
 
 #include <linux/mm.h>
 #include <linux/slab.h>
+#include <linux/app_prefetch.h>
 #include <linux/sched/autogroup.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/stat.h>
@@ -861,6 +862,8 @@ void __noreturn do_exit(long code)
 
 	tsk->exit_code = code;
 	taskstats_exit(tsk, group_dead);
+	if (group_dead)
+		app_launch_abort(tsk);
 
 	/*
 	 * Since sampling can touch ->mm, make sure to stop everything before we

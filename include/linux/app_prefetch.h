@@ -5,6 +5,7 @@
 #include <linux/compiler.h>
 
 struct inode;
+struct task_struct;
 
 #ifdef CONFIG_APP_LAUNCH_PREFETCH
 extern unsigned int app_prefetch_rec_uid;
@@ -12,6 +13,8 @@ extern unsigned int app_prefetch_rec_uid;
 void __app_prefetch_record(struct inode *inode, unsigned long index,
 			   unsigned long nr);
 void app_prefetch_uid_changed(void);
+void app_launch_begin(struct task_struct *leader);
+void app_launch_abort(struct task_struct *leader);
 
 static inline void app_prefetch_record(struct inode *inode,
 				       unsigned long index, unsigned long nr)
@@ -26,6 +29,14 @@ static inline void app_prefetch_record(struct inode *inode,
 }
 
 static inline void app_prefetch_uid_changed(void)
+{
+}
+
+static inline void app_launch_begin(struct task_struct *leader)
+{
+}
+
+static inline void app_launch_abort(struct task_struct *leader)
 {
 }
 #endif

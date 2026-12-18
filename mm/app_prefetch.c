@@ -4,8 +4,14 @@
  *
  * While a launch is in progress, the readahead windows issued on behalf
  * of the launching uid are remembered as (sb dev, ino, i_generation,
- * page range). The next time the same uid is specialised from zygote,
- * the ranges are replayed as readahead from an unbound worker.
+ * page range). The next time the same uid is a cold launch, the ranges
+ * are replayed as readahead from an unbound worker.
+ *
+ * A launch begins when the framework moves a thread group leader of an
+ * app uid into the cpuset named "top-app" and ends in app_learn. A
+ * process is cold if it is younger than cold_age_ms or its uid was
+ * specialised from zygote within that time (pre-forked processes are
+ * old at specialisation). The specialisation only starts the recording.
  *
  * Nothing is pinned between launches. Files are re-resolved at replay
  * time through the filesystem's export_operations, which validates the
@@ -21,6 +27,7 @@
 #include <linux/fscrypt.h>
 #include <linux/fsverity.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/kobject.h>
 #include <linux/list.h>
 #include <linux/mm.h>
@@ -88,10 +95,6 @@ static bool enable = true;
 module_param(enable, bool, 0644);
 MODULE_PARM_DESC(enable, "record and replay launch readahead");
 
-static bool launch_gate = true;
-module_param(launch_gate, bool, 0644);
-MODULE_PARM_DESC(launch_gate, "act only while am_app_launch is set");
-
 static unsigned int max_kb = 65536;
 module_param(max_kb, uint, 0644);
 MODULE_PARM_DESC(max_kb, "readahead budget per launch");
@@ -111,6 +114,10 @@ MODULE_PARM_DESC(record_ms, "recording window after the launch trigger");
 static char parent_comm[TASK_COMM_LEN] = "main";
 module_param_string(parent_comm, parent_comm, sizeof(parent_comm), 0644);
 MODULE_PARM_DESC(parent_comm, "zygote comm; empty disables the check");
+
+static unsigned int cold_age_ms = 2000;
+module_param(cold_age_ms, uint, 0644);
+MODULE_PARM_DESC(cold_age_ms, "process age or time since specialisation below which a top-app move is a cold launch");
 
 unsigned int app_prefetch_rec_uid;
 
@@ -136,6 +143,8 @@ static struct kobject *ap_kobj;
 static bool ap_ready;
 static uid_t last_uid;
 static unsigned long last_jiffies;
+static uid_t begin_uid;
+static unsigned long begin_jiffies;
 
 static atomic_long_t st_rec_sessions;
 static atomic_long_t st_rec_busy;
@@ -146,6 +155,12 @@ static atomic_long_t st_dead_files;
 static atomic_long_t st_nokey;
 static atomic_long_t st_stop_time;
 static atomic_long_t st_stop_mem;
+static atomic_long_t st_launch[AP_ST_NR];
+
+void ap_launch_stat_inc(enum ap_launch_stat which)
+{
+	atomic_long_inc(&st_launch[which]);
+}
 
 static bool ap_exportable(struct super_block *sb)
 {
@@ -666,18 +681,18 @@ static bool ap_parent_is_zygote(void)
 	return ret;
 }
 
+static bool ap_launch_ok(uid_t uid)
+{
+	if (!READ_ONCE(ap_ready) || !READ_ONCE(enable))
+		return false;
+	return uid >= AP_UID_MIN && uid <= AP_UID_MAX;
+}
+
 void app_prefetch_uid_changed(void)
 {
 	uid_t uid = __kuid_val(current_uid());
-	struct ap_job *job;
 
-	if (!READ_ONCE(ap_ready) || !READ_ONCE(enable))
-		return;
-	if (uid < AP_UID_MIN || uid > AP_UID_MAX)
-		return;
-	if (READ_ONCE(launch_gate) && !READ_ONCE(am_app_launch))
-		return;
-	if (!ap_parent_is_zygote())
+	if (!ap_launch_ok(uid) || !ap_parent_is_zygote())
 		return;
 
 	if (uid == READ_ONCE(last_uid) &&
@@ -687,14 +702,54 @@ void app_prefetch_uid_changed(void)
 	WRITE_ONCE(last_jiffies, jiffies);
 
 	ap_rec_start(uid);
-	ap_learn_uid_changed(uid);
+}
 
-	job = kmalloc(sizeof(*job), GFP_KERNEL);
+static bool ap_is_cold(uid_t uid, struct task_struct *leader)
+{
+	unsigned int age_ms = READ_ONCE(cold_age_ms);
+
+	if (ktime_get_ns() - leader->start_time <
+	    (u64)age_ms * NSEC_PER_MSEC)
+		return true;
+	return uid == READ_ONCE(last_uid) &&
+	       time_before(jiffies,
+			   READ_ONCE(last_jiffies) + msecs_to_jiffies(age_ms));
+}
+
+/* Called from cpuset_attach() with cpuset locks held: must not sleep. */
+void app_launch_begin(struct task_struct *leader)
+{
+	uid_t uid = __kuid_val(task_uid(leader));
+	struct ap_job *job;
+	bool cold;
+
+	if (!ap_launch_ok(uid))
+		return;
+
+	if (uid == READ_ONCE(begin_uid) &&
+	    time_before(jiffies, READ_ONCE(begin_jiffies) + 2 * HZ))
+		return;
+	WRITE_ONCE(begin_uid, uid);
+	WRITE_ONCE(begin_jiffies, jiffies);
+
+	cold = ap_is_cold(uid, leader);
+	atomic_long_inc(&st_launch[cold ? AP_ST_COLD : AP_ST_WARM]);
+	ap_learn_launch_begin(uid, leader, cold);
+	if (!cold)
+		return;
+
+	job = kmalloc(sizeof(*job), GFP_ATOMIC);
 	if (!job)
 		return;
 	job->uid = uid;
 	INIT_WORK(&job->work, ap_replay);
 	queue_work(ap_wq, &job->work);
+}
+
+/* The leader left top-app or the thread group is gone. */
+void app_launch_abort(struct task_struct *leader)
+{
+	ap_learn_launch_abort(leader->tgid);
 }
 
 static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
@@ -703,7 +758,10 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
 	return sysfs_emit(buf,
 			  "rec_sessions %ld\nrec_busy %ld\nrec_dropped %ld\n"
 			  "replays %ld\nreplay_pages %ld\ndead_files %ld\nnokey %ld\n"
-			  "stop_time %ld\nstop_mem %ld\nentries %u\n",
+			  "stop_time %ld\nstop_mem %ld\nentries %u\n"
+			  "launches_cold %ld\nlaunches_warm %ld\n"
+			  "launch_end_settle %ld\nlaunch_end_cap %ld\n"
+			  "launch_abort %ld\n",
 			  atomic_long_read(&st_rec_sessions),
 			  atomic_long_read(&st_rec_busy),
 			  atomic_long_read(&st_rec_dropped),
@@ -713,7 +771,12 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
 			  atomic_long_read(&st_nokey),
 			  atomic_long_read(&st_stop_time),
 			  atomic_long_read(&st_stop_mem),
-			  READ_ONCE(ap_nr_entries));
+			  READ_ONCE(ap_nr_entries),
+			  atomic_long_read(&st_launch[AP_ST_COLD]),
+			  atomic_long_read(&st_launch[AP_ST_WARM]),
+			  atomic_long_read(&st_launch[AP_ST_SETTLE]),
+			  atomic_long_read(&st_launch[AP_ST_CAP]),
+			  atomic_long_read(&st_launch[AP_ST_ABORT]));
 }
 
 static ssize_t entries_show(struct kobject *kobj, struct kobj_attribute *attr,

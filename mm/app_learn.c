@@ -2,16 +2,23 @@
 /*
  * Per-uid learned launch boost and prefetch budget.
  *
- * The power HAL announces a launch by setting am_app_launch for a fixed
- * window. The kernel owns the CPU frequency floor for that window: it
- * starts at the legacy level (2002 MHz until the window closes) and,
- * once zygote specialises the launching uid, moves to the level that
- * uid has been measured to need.
+ * app_prefetch reports a launch when the framework moves an app into
+ * the top-app cpuset. The kernel owns the CPU frequency floor of the
+ * launch from that moment on, at the level the uid has been measured to
+ * need (a new uid starts at the level above the legacy boost). A warm
+ * launch (process already running) is capped at the first level and
+ * never learned from.
  *
- * Every launch of a uid is sampled once (CPU time and major faults of
- * the process over sample_ms). The samples feed an exponential moving
- * average that moves the uid's level one step per launch. CPU-bound
- * launches step up, launches that are mostly waiting step down.
+ * The launch ends when the CPU time of the thread group stays below
+ * settle_pm of one cpu for settle_n polls in a row (not before min_ms),
+ * or at max_ms. The floor is dropped then, and for a cold launch the
+ * real window (duration, CPU time, major faults) feeds an exponential
+ * moving average that moves the uid's level one step per launch.
+ * CPU-bound launches step up, launches that are mostly waiting step
+ * down. The hold of a level is only an upper bound on the floor.
+ *
+ * A window is cancelled when the leader leaves top-app or the thread
+ * group exits.
  *
  * Energy never rises above the legacy boost on average. The level above
  * the legacy one (extra hold after the window) is paid for out of a
@@ -22,8 +29,7 @@
  * replay hit its budget and the app still faults a lot.
  *
  * The GPU follows the same shape. The launch window carries a GPU floor
- * that starts at the legacy 754 MHz and drops to the level of the uid
- * once it is known. While the app runs, mali_kbase reports one session
+ * at the level of the uid (at most the first level for a warm launch). While the app runs, mali_kbase reports one session
  * per stretch of frames (peak demand in MHz, share of frames that were
  * late or wanted more than the level allows). A uid starts at the top
  * level, with the top clock as the seed, and has to prove every step
@@ -37,12 +43,12 @@
 #include <linux/atomic.h>
 #include <linux/jiffies.h>
 #include <linux/kobject.h>
+#include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
-#include <linux/notifier.h>
 #include <linux/pid.h>
 #include <linux/sched.h>
 #include <linux/sched/cputime.h>
@@ -91,11 +97,14 @@ struct ap_look {
 struct ap_ident {
 	struct work_struct work;
 	uid_t uid;
+	pid_t tgid;
+	bool cold;
 	struct pid *pid;
 };
 
 struct ap_fb {
 	unsigned int cpu_pm;
+	unsigned int dur_ms;
 	unsigned int majflt;
 };
 
@@ -141,13 +150,29 @@ static unsigned int learn_samples = 2;
 module_param(learn_samples, uint, 0644);
 MODULE_PARM_DESC(learn_samples, "samples before a uid level may change");
 
-static unsigned int sample_ms = 3000;
-module_param(sample_ms, uint, 0644);
-MODULE_PARM_DESC(sample_ms, "sampling window after the uid is identified");
+static unsigned int settle_pm = 200;
+module_param(settle_pm, uint, 0644);
+MODULE_PARM_DESC(settle_pm, "CPU permille of one cpu below which a launch counts as settling");
 
-static unsigned int failsafe_ms = 6000;
-module_param(failsafe_ms, uint, 0644);
-MODULE_PARM_DESC(failsafe_ms, "release the floor if the window never closes");
+static unsigned int settle_n = 4;
+module_param(settle_n, uint, 0644);
+MODULE_PARM_DESC(settle_n, "consecutive settling polls that end a launch");
+
+static unsigned int poll_ms = 50;
+module_param(poll_ms, uint, 0644);
+MODULE_PARM_DESC(poll_ms, "launch CPU time polling interval");
+
+static unsigned int min_ms = 300;
+module_param(min_ms, uint, 0644);
+MODULE_PARM_DESC(min_ms, "shortest launch window");
+
+static unsigned int max_ms = 3000;
+module_param(max_ms, uint, 0644);
+MODULE_PARM_DESC(max_ms, "longest launch window");
+
+static unsigned int warm_max_ms = 1000;
+module_param(warm_max_ms, uint, 0644);
+MODULE_PARM_DESC(warm_max_ms, "longest window and floor hold of a warm launch");
 
 static bool gpu_learn = true;
 module_param(gpu_learn, bool, 0644);
@@ -182,10 +207,16 @@ static struct {
 	u64 cost;
 	s64 credit;
 	uid_t uid;
+	pid_t tgid;
+	bool cold;
+	unsigned int calm;
+	unsigned int win_ms;
 	struct pid *pid;
 	u64 cpu0;
+	u64 cpu_prev;
+	u64 t0;
+	u64 t_prev;
 	unsigned long mf0;
-	unsigned long t_ident;
 	unsigned int gkhz;
 	unsigned int glevel;
 } S = {
@@ -193,11 +224,12 @@ static struct {
 };
 
 static struct workqueue_struct *ap_wq;
-static struct work_struct begin_work;
-static struct work_struct finish_work;
+static struct work_struct abort_work;
 static struct delayed_work rel_work;
-static struct delayed_work sample_work;
+static struct delayed_work poll_work;
 static struct delayed_work grel_work;
+static pid_t ap_active_tgid;
+static pid_t ap_abort_tgid;
 static bool ap_ok;
 
 static atomic_long_t st_begins;
@@ -276,7 +308,7 @@ static void ap_gresched(void)
 		return;
 
 	due = S.t_begin + msecs_to_jiffies(ap_glv[S.glevel].hold_ms);
-	limit = S.t_begin + msecs_to_jiffies(READ_ONCE(failsafe_ms));
+	limit = S.t_begin + msecs_to_jiffies(S.win_ms);
 	if (time_after(due, limit))
 		due = limit;
 
@@ -369,7 +401,7 @@ static void ap_resched(void)
 	if (S.finished)
 		due = S.t_finish + msecs_to_jiffies(lv->ext_ms);
 	else
-		due = S.t_begin + msecs_to_jiffies(READ_ONCE(failsafe_ms));
+		due = S.t_begin + msecs_to_jiffies(S.win_ms);
 
 	if (lv->cap_ms) {
 		unsigned long cap = S.t_begin + msecs_to_jiffies(lv->cap_ms);
@@ -391,15 +423,21 @@ static void ap_drop_pid(void)
 	S.pid = NULL;
 }
 
+static u64 ap_task_cpu(struct task_struct *p)
+{
+	struct task_cputime tc;
+
+	thread_group_cputime(p, &tc);
+	return tc.sum_exec_runtime;
+}
+
 static void ap_task_stats(struct task_struct *p, u64 *cpu_ns,
 			  unsigned long *majflt)
 {
-	struct task_cputime tc;
 	struct task_struct *t;
 	unsigned long flags, mf = 0;
 
-	thread_group_cputime(p, &tc);
-	*cpu_ns = tc.sum_exec_runtime;
+	*cpu_ns = ap_task_cpu(p);
 
 	if (lock_task_sighand(p, &flags)) {
 		mf = p->signal->maj_flt;
@@ -410,73 +448,11 @@ static void ap_task_stats(struct task_struct *p, u64 *cpu_ns,
 	*majflt = mf;
 }
 
-static void ap_begin_fn(struct work_struct *work)
-{
-	mutex_lock(&S.lock);
-	if (S.started && !S.settled) {
-		if (!S.finished) {
-			S.finished = true;
-			S.t_finish = jiffies;
-		}
-		ap_release();
-	}
-	cancel_delayed_work(&rel_work);
-	cancel_delayed_work(&sample_work);
-	cancel_delayed_work(&grel_work);
-	ap_drop_pid();
-
-	S.started = true;
-	S.finished = false;
-	S.settled = false;
-	S.cost = 0;
-	S.uid = 0;
-	S.level = AP_LEARN_LV_DEF;
-	S.t_begin = jiffies;
-	S.t_apply = S.t_begin;
-
-	atomic_long_inc(&st_begins);
-	atomic_long_inc(&st_lv[AP_LEARN_LV_DEF]);
-	ap_set_floor(ap_lv[AP_LEARN_LV_DEF].khz);
-	ap_resched();
-
-	if (READ_ONCE(gpu_learn)) {
-		S.glevel = AP_LEARN_GLV_DEF;
-		atomic_long_inc(&st_glv[AP_LEARN_GLV_DEF]);
-		ap_gpu_set(ap_glv[AP_LEARN_GLV_DEF].launch_khz, true);
-		ap_gresched();
-	}
-	mutex_unlock(&S.lock);
-}
-
-static void ap_finish_fn(struct work_struct *work)
-{
-	mutex_lock(&S.lock);
-	if (S.started && !S.finished) {
-		S.finished = true;
-		S.t_finish = jiffies;
-		atomic_long_inc(&st_finishes);
-		ap_gpu_set(0, false);
-		if (S.khz)
-			ap_resched();
-		else
-			ap_settle();
-	}
-	mutex_unlock(&S.lock);
-}
-
 static void ap_rel_fn(struct work_struct *work)
 {
 	mutex_lock(&S.lock);
-	if (S.started && S.khz) {
-		unsigned long limit = S.t_begin +
-				      msecs_to_jiffies(READ_ONCE(failsafe_ms));
-
-		if (!S.finished && time_after_eq(jiffies, limit)) {
-			S.finished = true;
-			S.t_finish = jiffies;
-		}
+	if (S.started && S.khz)
 		ap_release();
-	}
 	mutex_unlock(&S.lock);
 }
 
@@ -495,62 +471,6 @@ static void ap_look_op(struct ap_learn *l, void *arg)
 	lk->glevel = l->g_level;
 }
 
-static void ap_ident_fn(struct work_struct *work)
-{
-	struct ap_ident *id = container_of(work, struct ap_ident, work);
-	struct task_struct *p;
-	struct ap_look lk = { AP_LEARN_LV_DEF, AP_LEARN_GLV_DEF };
-	unsigned int want, gwant;
-	unsigned int lo;
-
-	mutex_lock(&S.lock);
-	if (!S.started || S.settled)
-		goto out;
-	if (!ap_learn_entry_op(id->uid, true, ap_look_op, &lk))
-		goto out;
-
-	want = lk.level;
-	gwant = min_t(unsigned int, lk.glevel, AP_LEARN_GLV_MAX);
-	if (S.gkhz && READ_ONCE(gpu_learn) && gwant != S.glevel) {
-		S.glevel = gwant;
-		atomic_long_inc(&st_glv[gwant]);
-		ap_gpu_set(ap_glv[gwant].launch_khz, false);
-		ap_gresched();
-	}
-
-	lo = min_t(unsigned int, READ_ONCE(min_level), AP_LEARN_LV_MAX);
-	want = clamp_t(unsigned int, want, lo, AP_LEARN_LV_MAX);
-	if (want == AP_LEARN_LV_MAX && S.credit < (s64)ap_ext_cost()) {
-		atomic_long_inc(&st_deny_credit);
-		want = AP_LEARN_LV_DEF;
-	}
-
-	atomic_long_inc(&st_idents);
-	if (!S.finished && want != S.level) {
-		S.level = want;
-		atomic_long_inc(&st_lv[want]);
-		ap_set_floor(ap_lv[want].khz);
-		ap_resched();
-	}
-
-	ap_drop_pid();
-	p = get_pid_task(id->pid, PIDTYPE_TGID);
-	if (p) {
-		ap_task_stats(p, &S.cpu0, &S.mf0);
-		put_task_struct(p);
-		S.pid = id->pid;
-		id->pid = NULL;
-		S.uid = id->uid;
-		S.t_ident = jiffies;
-		mod_delayed_work(ap_wq, &sample_work,
-				 msecs_to_jiffies(READ_ONCE(sample_ms)));
-	}
-out:
-	mutex_unlock(&S.lock);
-	put_pid(id->pid);
-	kfree(id);
-}
-
 static void ap_fb_op(struct ap_learn *l, void *arg)
 {
 	const struct ap_fb *fb = arg;
@@ -565,7 +485,10 @@ static void ap_fb_op(struct ap_learn *l, void *arg)
 	if (!l->samples) {
 		l->cpu_pm = fb->cpu_pm;
 		l->majflt = fb->majflt;
+		l->dur_ms = fb->dur_ms;
 	} else {
+		d = (int)fb->dur_ms - (int)l->dur_ms;
+		l->dur_ms = (u16)((int)l->dur_ms + d / 4);
 		d = (int)fb->cpu_pm - (int)l->cpu_pm;
 		l->cpu_pm = (u16)((int)l->cpu_pm + d / 4);
 		d = (int)fb->majflt - (int)l->majflt;
@@ -605,28 +528,36 @@ static void ap_fb_op(struct ap_learn *l, void *arg)
 	l->pf_hit = 0;
 }
 
-static void ap_sample_fn(struct work_struct *work)
+/* S.lock held, @p is the launched thread group or NULL */
+static void ap_launch_end(struct task_struct *p, enum ap_launch_stat why)
 {
-	struct task_struct *p;
 	struct ap_fb fb;
 	unsigned long mf1;
 	unsigned int elapsed;
 	u64 cpu1;
 
-	mutex_lock(&S.lock);
-	if (!S.pid)
-		goto out;
+	if (!S.started || S.finished)
+		return;
 
-	p = get_pid_task(S.pid, PIDTYPE_TGID);
-	if (p) {
+	ap_launch_stat_inc(why);
+	S.finished = true;
+	S.t_finish = jiffies;
+	atomic_long_inc(&st_finishes);
+	cancel_delayed_work(&poll_work);
+	cancel_delayed_work(&grel_work);
+	ap_gpu_set(0, false);
+	if (READ_ONCE(ap_active_tgid) == S.tgid)
+		WRITE_ONCE(ap_active_tgid, 0);
+
+	if (p && S.cold && READ_ONCE(learn)) {
 		ap_task_stats(p, &cpu1, &mf1);
-		put_task_struct(p);
-
-		elapsed = jiffies_to_msecs(jiffies - S.t_ident);
-		if (elapsed >= 500 && cpu1 >= S.cpu0) {
+		elapsed = max_t(u64, div_u64(ktime_get_ns() - S.t0,
+					     NSEC_PER_MSEC), 1);
+		if (cpu1 >= S.cpu0) {
 			fb.cpu_pm = min_t(u64, div_u64(cpu1 - S.cpu0,
 						       1000 * elapsed),
 					  U16_MAX);
+			fb.dur_ms = min_t(unsigned int, elapsed, U16_MAX);
 			fb.majflt = mf1 >= S.mf0 ?
 				    min_t(unsigned long, mf1 - S.mf0, U16_MAX) : 0;
 			if (ap_learn_entry_op(S.uid, false, ap_fb_op, &fb))
@@ -634,44 +565,168 @@ static void ap_sample_fn(struct work_struct *work)
 		}
 	}
 	ap_drop_pid();
+
+	if (why == AP_ST_ABORT)
+		ap_release();
+	else if (S.khz)
+		ap_resched();
+	else
+		ap_settle();
+}
+
+static void ap_ident_fn(struct work_struct *work)
+{
+	struct ap_ident *id = container_of(work, struct ap_ident, work);
+	struct task_struct *p;
+	struct ap_look lk = { AP_LEARN_LV_DEF, AP_LEARN_GLV_DEF };
+	unsigned int want, gwant, lo;
+
+	mutex_lock(&S.lock);
+	if (S.started && !S.finished)
+		ap_launch_end(NULL, AP_ST_ABORT);
+	if (S.started && !S.settled)
+		ap_release();
+	cancel_delayed_work(&rel_work);
+	cancel_delayed_work(&poll_work);
+	cancel_delayed_work(&grel_work);
+	ap_drop_pid();
+
+	p = get_pid_task(id->pid, PIDTYPE_PID);
+	if (!p) {
+		ap_launch_stat_inc(AP_ST_ABORT);
+		if (READ_ONCE(ap_active_tgid) == id->tgid)
+			WRITE_ONCE(ap_active_tgid, 0);
+		goto out;
+	}
+
+	if (READ_ONCE(learn))
+		ap_learn_entry_op(id->uid, id->cold, ap_look_op, &lk);
+
+	want = lk.level;
+	gwant = min_t(unsigned int, lk.glevel, AP_LEARN_GLV_MAX);
+	lo = min_t(unsigned int, READ_ONCE(min_level), AP_LEARN_LV_MAX);
+	want = clamp_t(unsigned int, want, lo, AP_LEARN_LV_MAX);
+	if (want == AP_LEARN_LV_MAX && S.credit < (s64)ap_ext_cost()) {
+		atomic_long_inc(&st_deny_credit);
+		want = AP_LEARN_LV_DEF;
+	}
+	S.win_ms = READ_ONCE(max_ms);
+	if (!id->cold) {
+		want = min(want, 1U);
+		gwant = min(gwant, 1U);
+		S.win_ms = min(S.win_ms, READ_ONCE(warm_max_ms));
+	}
+
+	S.started = true;
+	S.finished = false;
+	S.settled = false;
+	S.cost = 0;
+	S.uid = id->uid;
+	S.tgid = id->tgid;
+	S.cold = id->cold;
+	S.calm = 0;
+	S.level = want;
+	S.t_begin = jiffies;
+	S.t_apply = S.t_begin;
+	S.t0 = S.t_prev = ktime_get_ns();
+	S.pid = id->pid;
+	id->pid = NULL;
+	ap_task_stats(p, &S.cpu0, &S.mf0);
+	S.cpu_prev = S.cpu0;
+	WRITE_ONCE(ap_active_tgid, id->tgid);
+
+	atomic_long_inc(&st_begins);
+	atomic_long_inc(&st_idents);
+	atomic_long_inc(&st_lv[want]);
+	ap_set_floor(ap_lv[want].khz);
+	ap_resched();
+
+	if (READ_ONCE(gpu_learn)) {
+		S.glevel = gwant;
+		atomic_long_inc(&st_glv[gwant]);
+		ap_gpu_set(ap_glv[gwant].launch_khz, true);
+		ap_gresched();
+	}
+	mod_delayed_work(ap_wq, &poll_work,
+			 msecs_to_jiffies(READ_ONCE(poll_ms)));
+	put_task_struct(p);
+out:
+	mutex_unlock(&S.lock);
+	put_pid(id->pid);
+	kfree(id);
+}
+
+static void ap_poll_fn(struct work_struct *work)
+{
+	struct task_struct *p;
+	u64 now, cpu, dt, ms;
+	unsigned int pm;
+
+	mutex_lock(&S.lock);
+	if (!S.started || S.finished || !S.pid)
+		goto out;
+
+	p = get_pid_task(S.pid, PIDTYPE_PID);
+	if (!p) {
+		ap_launch_end(NULL, AP_ST_ABORT);
+		goto out;
+	}
+
+	cpu = ap_task_cpu(p);
+	now = ktime_get_ns();
+	dt = now - S.t_prev;
+	pm = dt && cpu >= S.cpu_prev ?
+	     min_t(u64, div64_u64((cpu - S.cpu_prev) * 1000, dt), U32_MAX) : 0;
+	S.cpu_prev = cpu;
+	S.t_prev = now;
+	S.calm = pm < READ_ONCE(settle_pm) ? S.calm + 1 : 0;
+	ms = div_u64(now - S.t0, NSEC_PER_MSEC);
+
+	if (ms >= S.win_ms)
+		ap_launch_end(p, AP_ST_CAP);
+	else if (ms >= READ_ONCE(min_ms) && S.calm >= READ_ONCE(settle_n))
+		ap_launch_end(p, AP_ST_SETTLE);
+	else
+		mod_delayed_work(ap_wq, &poll_work,
+				 msecs_to_jiffies(READ_ONCE(poll_ms)));
+	put_task_struct(p);
 out:
 	mutex_unlock(&S.lock);
 }
 
-static int ap_launch_cb(struct notifier_block *nb, unsigned long val,
-			void *data)
+static void ap_abort_fn(struct work_struct *work)
 {
-	if (!READ_ONCE(ap_ok))
-		return NOTIFY_DONE;
-
-	if (val) {
-		if (!READ_ONCE(enable))
-			return NOTIFY_DONE;
-		queue_work(ap_wq, &begin_work);
-	} else {
-		queue_work(ap_wq, &finish_work);
-	}
-	return NOTIFY_OK;
+	mutex_lock(&S.lock);
+	if (S.started && !S.finished && S.tgid == READ_ONCE(ap_abort_tgid))
+		ap_launch_end(NULL, AP_ST_ABORT);
+	mutex_unlock(&S.lock);
 }
 
-static struct notifier_block ap_launch_nb = {
-	.notifier_call = ap_launch_cb,
-};
-
-void ap_learn_uid_changed(uid_t uid)
+void ap_learn_launch_begin(uid_t uid, struct task_struct *leader, bool cold)
 {
 	struct ap_ident *id;
 
-	if (!READ_ONCE(ap_ok) || !READ_ONCE(enable) || !READ_ONCE(learn))
+	if (!READ_ONCE(ap_ok) || !READ_ONCE(enable))
 		return;
 
-	id = kmalloc(sizeof(*id), GFP_KERNEL);
+	id = kmalloc(sizeof(*id), GFP_ATOMIC);
 	if (!id)
 		return;
 	id->uid = uid;
-	id->pid = get_task_pid(current, PIDTYPE_TGID);
+	id->tgid = leader->tgid;
+	id->cold = cold;
+	id->pid = get_task_pid(leader, PIDTYPE_PID);
+	WRITE_ONCE(ap_active_tgid, id->tgid);
 	INIT_WORK(&id->work, ap_ident_fn);
 	queue_work(ap_wq, &id->work);
+}
+
+void ap_learn_launch_abort(pid_t tgid)
+{
+	if (!tgid || READ_ONCE(ap_active_tgid) != tgid)
+		return;
+	WRITE_ONCE(ap_abort_tgid, tgid);
+	queue_work(ap_wq, &abort_work);
 }
 
 void ap_learn_init_entry(struct ap_learn *l)
@@ -816,12 +871,12 @@ static int ap_fmt(char *buf, int len, uid_t uid, const struct ap_learn *l)
 
 	return sysfs_emit_at(buf, len,
 			     "uid %u level %u floor_khz %u hold_ms %u+%u "
-			     "cpu_pm %u majflt %u samples %u pf_pct %u "
+			     "cpu_pm %u majflt %u dur_ms %u samples %u pf_pct %u "
 			     "replay_pages %u pf_hit %u up %u down %u "
 			     "cost_pct %u\n",
 			     uid, l->level, ap_lv[l->level].khz,
 			     ap_lv[l->level].cap_ms, ap_lv[l->level].ext_ms,
-			     l->cpu_pm, l->majflt, l->samples,
+			     l->cpu_pm, l->majflt, l->dur_ms, l->samples,
 			     l->pf_step * 100 / AP_LEARN_PF_DEF,
 			     l->pf_pages, l->pf_hit, l->lv_up, l->lv_down,
 			     pct);
@@ -910,16 +965,14 @@ int ap_learn_init(struct kobject *kobj)
 	if (!ap_wq)
 		return -ENOMEM;
 
-	INIT_WORK(&begin_work, ap_begin_fn);
-	INIT_WORK(&finish_work, ap_finish_fn);
+	INIT_WORK(&abort_work, ap_abort_fn);
 	INIT_DELAYED_WORK(&rel_work, ap_rel_fn);
-	INIT_DELAYED_WORK(&sample_work, ap_sample_fn);
+	INIT_DELAYED_WORK(&poll_work, ap_poll_fn);
 	INIT_DELAYED_WORK(&grel_work, ap_grel_fn);
 
 	if (kobj && sysfs_create_group(kobj, &ap_learn_group))
 		pr_warn("app_learn: sysfs registration failed\n");
 
-	am_app_launch_notifier_register(&ap_launch_nb);
 	WRITE_ONCE(ap_ok, true);
 	return 0;
 }
