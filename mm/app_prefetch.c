@@ -18,6 +18,8 @@
 #include <linux/cred.h>
 #include <linux/exportfs.h>
 #include <linux/fs.h>
+#include <linux/fscrypt.h>
+#include <linux/fsverity.h>
 #include <linux/jiffies.h>
 #include <linux/kobject.h>
 #include <linux/list.h>
@@ -141,6 +143,7 @@ static atomic_long_t st_rec_dropped;
 static atomic_long_t st_replays;
 static atomic_long_t st_replay_pages;
 static atomic_long_t st_dead_files;
+static atomic_long_t st_nokey;
 static atomic_long_t st_stop_time;
 static atomic_long_t st_stop_mem;
 
@@ -434,7 +437,7 @@ out:
 	spin_unlock(&rec_lock);
 }
 
-static bool ap_open_file(struct ap_open *o, const struct ap_file *f)
+static int ap_open_file(struct ap_open *o, const struct ap_file *f)
 {
 	struct fid fid = {};
 	struct super_block *sb;
@@ -443,7 +446,7 @@ static bool ap_open_file(struct ap_open *o, const struct ap_file *f)
 
 	sb = user_get_super(f->dev);
 	if (!sb)
-		return false;
+		return -ENOENT;
 	if (!ap_exportable(sb))
 		goto drop_sb;
 
@@ -461,13 +464,25 @@ static bool ap_open_file(struct ap_open *o, const struct ap_file *f)
 		goto drop_sb;
 	}
 
+	/*
+	 * A handle lookup skips what open() sets up: without the fscrypt key
+	 * the read bios have no crypt context, and without the fs-verity info
+	 * unverified pages would land in the page cache.
+	 */
+	if ((IS_ENCRYPTED(inode) && !fscrypt_has_encryption_key(inode)) ||
+	    (IS_VERITY(inode) && !fsverity_active(inode))) {
+		dput(d);
+		drop_super(sb);
+		return -ENOKEY;
+	}
+
 	o->sb = sb;
 	o->dentry = d;
 	o->inode = inode;
-	return true;
+	return 0;
 drop_sb:
 	drop_super(sb);
-	return false;
+	return -ENOENT;
 }
 
 static void ap_close_file(struct ap_open *o)
@@ -519,6 +534,7 @@ static void ap_replay(struct work_struct *work)
 	uid_t uid = job->uid;
 	u32 nf = 0, nr = 0, i, cur = U32_MAX;
 	bool any_dead = false, hit = false;
+	int ret;
 
 	kfree(job);
 	bitmap_zero(dead, AP_ENTRY_FILES);
@@ -570,7 +586,10 @@ static void ap_replay(struct work_struct *work)
 		if (r->file != cur) {
 			ap_close_file(&of);
 			cur = r->file;
-			if (!ap_open_file(&of, &files[cur])) {
+			ret = ap_open_file(&of, &files[cur]);
+			if (ret == -ENOKEY) {
+				atomic_long_inc(&st_nokey);
+			} else if (ret) {
 				set_bit(cur, dead);
 				any_dead = true;
 			}
@@ -683,7 +702,7 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
 {
 	return sysfs_emit(buf,
 			  "rec_sessions %ld\nrec_busy %ld\nrec_dropped %ld\n"
-			  "replays %ld\nreplay_pages %ld\ndead_files %ld\n"
+			  "replays %ld\nreplay_pages %ld\ndead_files %ld\nnokey %ld\n"
 			  "stop_time %ld\nstop_mem %ld\nentries %u\n",
 			  atomic_long_read(&st_rec_sessions),
 			  atomic_long_read(&st_rec_busy),
@@ -691,6 +710,7 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
 			  atomic_long_read(&st_replays),
 			  atomic_long_read(&st_replay_pages),
 			  atomic_long_read(&st_dead_files),
+			  atomic_long_read(&st_nokey),
 			  atomic_long_read(&st_stop_time),
 			  atomic_long_read(&st_stop_mem),
 			  READ_ONCE(ap_nr_entries));
